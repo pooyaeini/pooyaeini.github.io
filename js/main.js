@@ -84,15 +84,16 @@ if ("IntersectionObserver" in window) {
 
 /* ---------- Scroll to journey progress ---------- */
 const stages = $$(".stage").sort((a, b) => a.dataset.stage - b.dataset.stage);
-let bounds = [];
+const canvas = $("#gl");
+let bounds = [], vh = 1;
 function measure() {
-  const vh = window.innerHeight;
+  vh = canvas.clientHeight || window.innerHeight;   // the canvas ignores a phone's collapsing URL bar, so the mapping does too
   bounds = stages.map((el) => el.getBoundingClientRect().top + window.scrollY);
   bounds[0] = vh * 0.5;
   bounds.push(Math.max(bounds[bounds.length - 1] + 1, document.documentElement.scrollHeight - vh * 0.5));
 }
 function progress() {
-  const ref = window.scrollY + window.innerHeight * 0.5;
+  const ref = window.scrollY + vh * 0.5;
   for (let k = 0; k < stages.length; k++) {
     if (ref < bounds[k + 1] || k === stages.length - 1) {
       return Math.max(0, Math.min(stages.length - 0.0001, k + (ref - bounds[k]) / (bounds[k + 1] - bounds[k])));
@@ -122,71 +123,80 @@ const ecgWave = (ph) => {
   return g(0.9, 0.035, 0.12) + g(0.985, 0.006, -0.12) + g(0.0, 0.009, 1) + g(1.0, 0.009, 1) + g(0.018, 0.008, -0.28) + g(0.25, 0.05, 0.25);
 };
 const trace = new Float32Array(200);
-let head = 0;
+let head = 0, ecgShown = false;
+const checkEcg = () => { ecgShown = getComputedStyle(ecg).display !== "none"; };
 function drawEcg(time) {
   const ph = (time / 0.94) % 1;
   trace[head] = ecgWave(ph);
   head = (head + 1) % trace.length;
   const w = ecg.width, h = ecg.height;
   ex.clearRect(0, 0, w, h);
-  ex.lineWidth = 1.5;
-  ex.strokeStyle = "#ff4d63";
-  ex.shadowColor = "#ff2b45";
-  ex.shadowBlur = 6;
   ex.beginPath();
   for (let i = 0; i < trace.length; i++) {
     const v = trace[(head + i) % trace.length];
     const x = (i / trace.length) * w, y = h * 0.66 - v * h * 0.55;
     i ? ex.lineTo(x, y) : ex.moveTo(x, y);
   }
-  ex.stroke();
+  // Two soft wide strokes under the line stand in for a canvas shadow, which is slow to blur every frame.
+  ex.strokeStyle = "rgba(255, 43, 69, 0.13)";
+  ex.lineWidth = 9; ex.stroke();
+  ex.lineWidth = 5; ex.stroke();
+  ex.strokeStyle = "#ff4d63";
+  ex.lineWidth = 1.5; ex.stroke();
 }
 
 /* ---------- Labels projected from the 3D scene ---------- */
 const labelLayer = $("#labels");
 const labelEls = new Map();
+let labelFrame = 0;
 function drawLabels(list) {
-  const seen = new Set();
+  labelFrame++;
   for (const { l, x, y, a } of list) {
-    let el = labelEls.get(l);
-    if (!el) {
-      el = document.createElement("div");
+    let rec = labelEls.get(l);
+    if (!rec) {
+      const el = document.createElement("div");
       el.className = "label";
       el.innerHTML = `<i></i><span><b>${l.text}</b><em>${l.sub}</em></span>`;
       labelLayer.appendChild(el);
-      labelEls.set(l, el);
+      labelEls.set(l, rec = { el });
     }
-    el.style.transform = `translate3d(${x.toFixed(1)}px, ${y.toFixed(1)}px, 0)`;
-    el.style.opacity = a.toFixed(3);
-    seen.add(l);
+    const pos = `translate3d(${x.toFixed(1)}px, ${y.toFixed(1)}px, 0)`;
+    if (pos !== rec.pos) rec.el.style.transform = rec.pos = pos;
+    setOpacity(rec, a);
+    rec.seen = labelFrame;
   }
-  for (const [l, el] of labelEls) if (!seen.has(l)) el.style.opacity = "0";
+  for (const rec of labelEls.values()) if (rec.seen !== labelFrame) setOpacity(rec, 0);
+}
+/* Only touches the DOM when the rounded value changes; at 0 the element leaves the compositor entirely. */
+function setOpacity(rec, v) {
+  const o = v.toFixed(2);
+  if (o === rec.o) return;
+  rec.o = rec.el.style.opacity = o;
+  rec.el.classList.toggle("is-off", o === "0.00");
 }
 
 /* ---------- Boot the WebGL journey ---------- */
-const veil = $("#veil");
+const veil = { el: $("#veil") };
 const loader = $("#loader");
 const finishLoading = () => { document.body.classList.remove("is-loading"); loader.classList.add("is-done"); };
 setTimeout(finishLoading, 6000);
 
-function hasWebGL() {
-  try { const c = document.createElement("canvas"); return !!(window.WebGLRenderingContext && (c.getContext("webgl2") || c.getContext("webgl"))); } catch { return false; }
-}
-
 async function boot() {
   measure();
-  if (!hasWebGL()) { document.body.classList.add("no-gl"); finishLoading(); return; }
-  let world;
+  const context = canvas.getContext("webgl2", { alpha: false, antialias: false, depth: false, powerPreference: "high-performance" });
+  if (!context) { document.body.classList.add("no-gl"); finishLoading(); return; }
+  let world, started = false;
   try {
     const { createWorld } = await import("./gl/world.js");
-    world = createWorld($("#gl"), {
+    world = createWorld(canvas, context, {
       mobile, reduced, instant: /[?&]instant\b/.test(location.search),
       onFrame({ stage, veil: v, veilColor, labels, time }) {
-        veil.style.opacity = v.toFixed(3);
-        if (v > 0.01) veil.style.setProperty("--veil", veilColor);
+        if (v > 0.01 && veil.color !== veilColor) veil.el.style.setProperty("--veil", veil.color = veilColor);
+        setOpacity(veil, v);
         drawLabels(labels);
-        drawEcg(time);
+        if (ecgShown && stage < 7) drawEcg(time);
         setStageUI(stage);
+        if (!started) { started = true; requestAnimationFrame(() => requestAnimationFrame(finishLoading)); }
       },
     });
   } catch (err) {
@@ -197,13 +207,22 @@ async function boot() {
   }
   const onScroll = () => world.setProgress(progress());
   window.addEventListener("scroll", onScroll, { passive: true });
-  window.addEventListener("resize", () => { measure(); world.resize(); onScroll(); });
+  // Phones fire resize whenever the URL bar slides; only a new width or a large height change is a real one.
+  let w0 = innerWidth, h0 = innerHeight, timer;
+  window.addEventListener("resize", () => {
+    clearTimeout(timer);
+    timer = setTimeout(() => {
+      if (mobile && innerWidth === w0 && Math.abs(innerHeight - h0) < h0 * 0.25) return;
+      w0 = innerWidth; h0 = innerHeight;
+      measure(); checkEcg(); world.resize(); onScroll();
+    }, mobile ? 120 : 60);
+  });
   new ResizeObserver(() => { measure(); onScroll(); }).observe(document.body);
   if (!mobile) window.addEventListener("pointermove", (e) => world.setPointer((e.clientX / innerWidth) * 2 - 1, -((e.clientY / innerHeight) * 2 - 1)), { passive: true });
   document.addEventListener("visibilitychange", () => world.setRunning(!document.hidden));
+  checkEcg();
   onScroll();
   world.start();
-  requestAnimationFrame(() => requestAnimationFrame(finishLoading));
 }
 boot();
 

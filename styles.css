@@ -53,12 +53,14 @@ sup { font-size: 0.7em; line-height: 0; }
 :focus-visible { outline: 2px solid var(--teal); outline-offset: 3px; border-radius: 6px; }
 
 /* ---------- Persistent layers ---------- */
-.gl { position: fixed; inset: 0; width: 100vw; height: 100vh; z-index: 0; display: block; }
+.gl { position: fixed; top: 0; left: 0; width: 100vw; height: 100vh; height: 100lvh; z-index: 0; display: block; }
 .veil {
   position: fixed; inset: 0; z-index: 1; pointer-events: none; opacity: 0;
   background: radial-gradient(60% 70% at 62% 50%, rgba(255, 200, 205, 0.28), transparent 70%), var(--veil);
 }
+/* The renderer draws grain and vignette itself (js/gl/post.js); this layer only serves the static fallback. */
 .grain {
+  display: none;
   position: fixed; inset: 0; z-index: 2; pointer-events: none;
   background:
     radial-gradient(120% 90% at 60% 45%, transparent 55%, rgba(0, 0, 0, 0.55) 100%),
@@ -66,6 +68,7 @@ sup { font-size: 0.7em; line-height: 0; }
   opacity: 0.55;
   mix-blend-mode: overlay;
 }
+.no-gl .grain { display: block; }
 .no-gl .gl, .no-gl .labels, .no-gl .hud__ecg { display: none; }
 .no-gl { background: radial-gradient(90% 70% at 70% 30%, #2a0710 0%, #0a0d16 45%, var(--bg) 100%) fixed; }
 
@@ -75,6 +78,7 @@ sup { font-size: 0.7em; line-height: 0; }
   background: var(--bg); transition: opacity 0.9s var(--ease), visibility 0.9s;
 }
 .loader.is-done { opacity: 0; visibility: hidden; }
+.loader.is-done path { animation-play-state: paused; }
 .loader__ecg { width: 240px; height: 60px; }
 .loader__ecg path {
   fill: none; stroke: var(--red); stroke-width: 2.2; stroke-linecap: round; stroke-linejoin: round;
@@ -87,6 +91,7 @@ sup { font-size: 0.7em; line-height: 0; }
 /* ---------- Projected anatomical labels ---------- */
 .labels { position: fixed; inset: 0; z-index: 3; pointer-events: none; overflow: hidden; }
 .label { position: absolute; left: 0; top: 0; opacity: 0; transition: opacity 0.25s linear; will-change: transform, opacity; }
+.label.is-off { visibility: hidden; transition: opacity 0.25s linear, visibility 0s 0.25s; }
 .label i {
   position: absolute; left: -5px; top: -5px; width: 10px; height: 10px; border-radius: 50%;
   border: 1.5px solid #fff; background: rgba(255, 59, 82, 0.9); box-shadow: 0 0 14px rgba(255, 59, 82, 0.9);
@@ -200,8 +205,9 @@ main { position: relative; z-index: 5; }
 }
 .scrollcue span { width: 1px; height: 44px; background: linear-gradient(var(--red), transparent); position: relative; overflow: hidden; }
 .scrollcue span::after { content: ""; position: absolute; left: 0; top: -40%; width: 1px; height: 40%; background: #fff; animation: drip 2s var(--ease) infinite; }
-@keyframes drip { to { top: 100%; } }
+@keyframes drip { to { transform: translateY(350%); } }
 body:not([data-stage="0"]) .scrollcue { opacity: 0; }
+body:not([data-stage="0"]) .scrollcue span::after { animation-play-state: paused; }
 .scrollcue { transition: opacity 0.4s; }
 
 /* ---------- Panels ---------- */
@@ -377,6 +383,15 @@ body[data-stage="4"] .panel, body[data-stage="5"] .panel, body[data-stage="6"] .
   .label em { display: none; }
   .training li { flex-direction: column; gap: 2px; }
   .training em { text-align: left; }
+}
+
+/* Blurring what is behind a panel means re-blurring the canvas every frame; phones get denser glass instead. */
+@media (pointer: coarse), (max-width: 900px) {
+  .panel, .hud, .btn--ghost { backdrop-filter: none; -webkit-backdrop-filter: none; }
+  .panel { background: rgba(7, 9, 14, 0.9); }
+  body[data-stage="4"] .panel, body[data-stage="5"] .panel, body[data-stage="6"] .panel { background: rgba(26, 8, 13, 0.92); }
+  .hud { background: rgba(8, 9, 14, 0.86); }
+  .btn--ghost { background: rgba(8, 11, 18, 0.6); }
 }
 
 @media (prefers-reduced-motion: reduce) {

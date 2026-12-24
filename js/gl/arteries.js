@@ -1,6 +1,6 @@
 /* Stage 2: the aorta and its branches, with carotid plaque, a dissection flap and an abdominal aneurysm. */
 import * as THREE from "three";
-import { rng, PathTable, variableTube, POINT_FRAG, smooth, lerp } from "./common.js";
+import { rng, PathTable, variableTube, mergeGeometries, pathTexture, PATH_GLSL, POINT_FRAG, smooth, lerp } from "./common.js";
 import { glowTexture } from "./body.js";
 
 const V = (x, y, z) => new THREE.Vector3(x, y, z);
@@ -49,7 +49,7 @@ function vesselMaterial(color, rim, path = 0xd9892e, wave = 1.6) {
 
 export const RENAL_END = V(1.35, -0.55, -0.35);
 
-export function createArteries({ mobile, reduced }) {
+export function* createArteries({ mobile, reduced }) {
   const group = new THREE.Group();
   const rand = rng(23);
 
@@ -86,16 +86,20 @@ export function createArteries({ mobile, reduced }) {
 
   const mat = vesselMaterial(0x9b1022, 0xff3d52);
   const radial = mobile ? 28 : 48;
-  group.add(new THREE.Mesh(variableTube(aortaT, radial, (u) => aortaR(u), (u) => Math.min(1, aaa(u) * 1.2)), mat));
+  const tubes = [variableTube(aortaT, radial, (u) => aortaR(u), (u) => Math.min(1, aaa(u) * 1.2))];
+  yield;
 
   const flows = [{ table: aortaT, r: aortaR, n: mobile ? 700 : 1500 }];
   for (const b of branches) {
     const t = new PathTable(curve(b.pts), 90);
     const rf = (u) => lerp(b.r[0], b.r[1], u);
     const shade = b.carotid ? (u) => smooth(0.72, 1.0, u) : () => 0;
-    group.add(new THREE.Mesh(variableTube(t, 20, rf, shade), mat));
+    tubes.push(variableTube(t, 20, rf, shade));
     flows.push({ table: t, r: rf, n: Math.round(t.length * b.r[0] * (mobile ? 250 : 520)) });
+    yield;
   }
+  group.add(new THREE.Mesh(mergeGeometries(tubes), mat));
+  yield;
 
   /* Carotid bulb plaque: an amber lipid-rich lesion at the bifurcation */
   const plaqueMat = new THREE.MeshBasicMaterial({ color: new THREE.Color(1.6, 0.95, 0.35), transparent: true, opacity: 0.9, blending: THREE.AdditiveBlending, depthWrite: false });
@@ -118,32 +122,36 @@ export function createArteries({ mobile, reduced }) {
   const flapMid = V(0, 0, 0); aortaT.point(0.46, flapMid);
   const aaaPos = V(0, 0, 0); aortaT.point(uAAA, aaaPos);
 
-  /* Intraluminal flow: particles advected along each vessel with a pulsatile velocity */
+  /* Intraluminal flow: particles advected along each vessel (in the vertex shader) with a pulsatile velocity */
   const total = flows.reduce((s, f) => s + f.n, 0);
-  const fpos = new Float32Array(total * 3);
-  const fcol = new Float32Array(total * 3);
-  const seeds = [];
+  const seeds = new Float32Array(total * 3);   // u, angle, radius fraction
+  const traits = new Float32Array(total * 3);  // vessel, speed, brightness
   let k = 0;
-  for (const f of flows) {
-    f.start = k; f.phase = 0;
+  flows.forEach((f, row) => {
     for (let i = 0; i < f.n; i++, k++) {
-      seeds.push({ u: rand(), a: rand() * Math.PI * 2, r: Math.sqrt(rand()) * 0.82, v: 0.7 + rand() * 0.6 });
-      const c = 0.6 + rand() * 0.5;
-      fcol.set([1.6 * c, 0.22 * c, 0.2 * c], k * 3);
+      const o = ((k * 7919) % total) * 3;      // interleave vessels so a shorter draw range thins them evenly
+      seeds.set([rand(), rand() * Math.PI * 2, Math.sqrt(rand()) * 0.82], o);
+      traits.set([row, 0.7 + rand() * 0.6, 0.6 + rand() * 0.5], o);
     }
-  }
+  });
+  const phase = new Float32Array(flows.length);
   const fgeo = new THREE.BufferGeometry();
-  fgeo.setAttribute("position", new THREE.BufferAttribute(fpos, 3).setUsage(THREE.DynamicDrawUsage));
-  fgeo.setAttribute("color", new THREE.BufferAttribute(fcol, 3));
+  fgeo.setAttribute("position", new THREE.BufferAttribute(seeds, 3));
+  fgeo.setAttribute("aTraits", new THREE.BufferAttribute(traits, 3));
   const fmat = new THREE.ShaderMaterial({
     transparent: true, depthWrite: false, blending: THREE.AdditiveBlending,
-    uniforms: { uSize: { value: 26 }, uPR: { value: 1 }, uOpacity: { value: 1 } },
+    uniforms: { uSize: { value: 26 }, uPR: { value: 1 }, uPhase: { value: phase }, uPath: { value: pathTexture(flows.map((f) => f.table), 256, flows.map((f) => f.r)) } },
     vertexShader: /* glsl */ `
-      attribute vec3 color; uniform float uSize, uPR, uOpacity;
+      attribute vec3 aTraits; uniform float uSize, uPR, uPhase[${flows.length}];
       varying vec3 vColor; varying float vAlpha;
+      ${PATH_GLSL}
       void main(){
-        vec4 mv = modelViewMatrix * vec4(position, 1.0);
-        vColor = color; vAlpha = uOpacity;
+        int f = int(aTraits.x), row = f * 3;
+        float u = min(fract(position.x + uPhase[f] * aTraits.y), 0.9999);
+        vec4 c = pathAt(u, row);
+        vec3 radial = normalize(pathAt(u, row + 1).xyz) * cos(position.y) + normalize(pathAt(u, row + 2).xyz) * sin(position.y);
+        vec4 mv = modelViewMatrix * vec4(c.xyz + radial * c.w * position.z, 1.0);
+        vColor = vec3(1.6, 0.22, 0.2) * aTraits.z; vAlpha = 1.0;
         gl_PointSize = uSize * uPR / -mv.z;
         gl_Position = projectionMatrix * mv;
       }`,
@@ -162,7 +170,6 @@ export function createArteries({ mobile, reduced }) {
   const camPos = curve([V(1.6, 5.9, 4.6), V(3.4, 7.6, 7.2), V(4.8, 3.6, 7.4), V(4.4, -0.6, 7.0), V(3.2, -2.1, 5.0), V(1.9, -0.9, 1.2)]);
   const camTgt = curve([V(0.12, 4.9, -0.1), V(0.25, 6.9, 0.0), V(0.65, 3.4, -0.5), V(0.25, -1.1, -0.2), V(0.1, -2.05, 0.0), V(0.9, -0.5, -0.3)]);
   const tmp = V(0, 0, 0);
-  const TP = V(0, 0, 0), TN = V(0, 0, 0), TB = V(0, 0, 0);
 
   return {
     group,
@@ -173,6 +180,7 @@ export function createArteries({ mobile, reduced }) {
       { text: "Abdominal aortic aneurysm", sub: "miRNA biomarkers", pos: aaaPos.clone().add(V(0.5, 0.1, 0)), stages: [2], range: [0.58, 0.9] },
     ],
     setPixelRatio(pr) { fmat.uniforms.uPR.value = pr; },
+    setDensity(d) { fgeo.setDrawRange(0, Math.round(total * d)); },
     rig(stage, u, time, pos, target) {
       const w = smooth(0, 1, Math.min(1, u / 0.84));
       camPos.getPoint(w * 0.8, pos);
@@ -182,28 +190,14 @@ export function createArteries({ mobile, reduced }) {
       const dive = smooth(0.82, 1.0, u);
       if (dive > 0) {
         target.lerp(RENAL_END, dive);
-        pos.lerp(tmp.copy(RENAL_END).add(V(0.12, 0.04, 0.2)), dive * 0.96);
+        pos.lerp(tmp.set(RENAL_END.x + 0.12, RENAL_END.y + 0.04, RENAL_END.z + 0.2), dive * 0.96);
       }
       if (!reduced) pos.y += Math.sin(time * 0.3) * 0.03;
     },
     update(time, state, dt) {
       mat.uniforms.uTime.value = time;
       const drive = reduced ? 0.3 : 0.45 + state.beat * 1.3;
-      const a = fgeo.attributes.position.array;
-      for (const f of flows) {
-        f.phase += (dt * drive * 1.2) / f.table.length;
-        for (let i = 0; i < f.n; i++) {
-          const s = seeds[f.start + i];
-          const u = (s.u + f.phase * s.v) % 1;
-          f.table.point(u, TP); f.table.normal(u, TN); f.table.binormal(u, TB);
-          const r = f.r(u) * s.r;
-          const o = (f.start + i) * 3;
-          a[o] = TP.x + (TN.x * Math.cos(s.a) + TB.x * Math.sin(s.a)) * r;
-          a[o + 1] = TP.y + (TN.y * Math.cos(s.a) + TB.y * Math.sin(s.a)) * r;
-          a[o + 2] = TP.z + (TN.z * Math.cos(s.a) + TB.z * Math.sin(s.a)) * r;
-        }
-      }
-      fgeo.attributes.position.needsUpdate = true;
+      for (let i = 0; i < flows.length; i++) phase[i] += (dt * drive * 1.2) / flows[i].table.length;
       plaqueMat.opacity = 0.65 + Math.sin(time * 2.2) * 0.2;
       flapMat.opacity = 0.6 + state.beat * 0.35;
     },

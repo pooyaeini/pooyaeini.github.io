@@ -1,6 +1,6 @@
 /* Stage 1: a sculpted, beating heart with coronary circulation and the great vessels. */
 import * as THREE from "three";
-import { rng, vnoise3, NOISE_GLSL, smooth, lerp } from "./common.js";
+import { rng, vnoise3, mergeGeometries, NOISE_GLSL, smooth, lerp } from "./common.js";
 import { glowTexture } from "./body.js";
 
 const V = (x, y, z) => new THREE.Vector3(x, y, z);
@@ -32,8 +32,7 @@ function shape(d) {
   return { r, fat: Math.max(iv, av) };
 }
 
-function place(d, extra, out) {
-  const { r } = shape(d);
+function place(d, extra, out, r = shape(d).r) {
   out.copy(d).multiplyScalar(r + extra);
   out.y *= 1.2;
   if (out.y < 0) {
@@ -45,16 +44,18 @@ function place(d, extra, out) {
   return out.applyMatrix4(ROTM);
 }
 
-function buildHeartGeometry(wSeg, hSeg) {
+function* buildHeartGeometry(wSeg, hSeg) {
   const g = new THREE.SphereGeometry(1, wSeg, hSeg);
   const p = g.attributes.position;
   const fat = new Float32Array(p.count);
   const d = new THREE.Vector3(), o = new THREE.Vector3();
   for (let i = 0; i < p.count; i++) {
     d.fromBufferAttribute(p, i).normalize();
-    fat[i] = shape(d).fat;
-    place(d, 0, o);
+    const sh = shape(d);
+    fat[i] = sh.fat;
+    place(d, 0, o, sh.r);
     p.setXYZ(i, o.x, o.y, o.z);
+    if (i % 1500 === 1499) yield;
   }
   g.setAttribute("aFat", new THREE.BufferAttribute(fat, 1));
   g.computeVertexNormals();
@@ -91,7 +92,8 @@ function coronaryCurves() {
 const HEART_VERT = /* glsl */ `
   uniform float uBeat, uBeat2, uTime;
   attribute float aFat;
-  varying vec3 vN; varying vec3 vV; varying vec3 vP; varying float vFat; varying vec2 vUv;
+  varying vec3 vN; varying vec3 vV; varying vec3 vP; varying float vFat; varying vec2 vUv; varying float vNz;
+  ${NOISE_GLSL}
   vec3 beatDisp(vec3 p){
     float vent = smoothstep(0.55, -1.0, p.y);
     float atr = smoothstep(0.25, 0.9, p.y);
@@ -101,6 +103,7 @@ const HEART_VERT = /* glsl */ `
   void main(){
     vec3 p = beatDisp(position);
     vP = position; vFat = aFat; vUv = uv;
+    vNz = snoise(position * 3.0) * 0.5 + 0.5;   // broad mottling is smooth enough to interpolate
     vec4 mv = modelViewMatrix * vec4(p, 1.0);
     vN = normalize(normalMatrix * normal);
     vV = normalize(-mv.xyz);
@@ -110,15 +113,18 @@ const HEART_VERT = /* glsl */ `
 const HEART_FRAG = /* glsl */ `
   uniform float uTime, uBeat, uDim, uEnd;
   uniform vec3 uBase, uBase2, uFatCol, uRimCol, uGlow;
-  varying vec3 vN; varying vec3 vV; varying vec3 vP; varying float vFat; varying vec2 vUv;
+  varying vec3 vN; varying vec3 vV; varying vec3 vP; varying float vFat; varying vec2 vUv; varying float vNz;
   ${NOISE_GLSL}
   void main(){
     vec3 n = normalize(vN);
-    float nz = snoise(vP * 3.0) * 0.5 + 0.5;
     float fib = snoise(vec3(vP.x * 5.0, vP.y * 26.0 + vP.x * 6.0, vP.z * 5.0));
-    float fine = snoise(vP * 22.0);
-    vec3 alb = mix(uBase, uBase2, nz) * (0.9 + 0.1 * fib);
-    float fatAmt = clamp(vFat * (0.75 + 0.5 * snoise(vP * 9.0)), 0.0, 1.0);
+    #ifdef LITE
+      float fine = fib;
+    #else
+      float fine = snoise(vP * 22.0);
+    #endif
+    vec3 alb = mix(uBase, uBase2, vNz) * (0.9 + 0.1 * fib);
+    float fatAmt = vFat > 0.004 ? clamp(vFat * (0.75 + 0.5 * snoise(vP * 9.0)), 0.0, 1.0) : 0.0;
     alb = mix(alb, uFatCol * (0.85 + 0.15 * fine), fatAmt * 0.85);
     vec3 L1 = normalize(vec3(0.6, 0.8, 0.7));
     vec3 L2 = normalize(vec3(-0.9, 0.1, 0.35));
@@ -141,8 +147,9 @@ const HEART_FRAG = /* glsl */ `
   }
 `;
 
-function tissueMaterial(base, base2, { fat = 0xa9793c, rim = 0xff5a6a, glow = 0xff2040, end = 0 } = {}) {
+function tissueMaterial(lite, base, base2, { fat = 0xa9793c, rim = 0xff5a6a, glow = 0xff2040, end = 0 } = {}) {
   return new THREE.ShaderMaterial({
+    defines: lite ? { LITE: "" } : {},
     uniforms: {
       uTime: { value: 0 }, uBeat: { value: 0 }, uBeat2: { value: 0 }, uDim: { value: 1 }, uEnd: { value: end },
       uBase: { value: new THREE.Color(base) }, uBase2: { value: new THREE.Color(base2) },
@@ -154,50 +161,55 @@ function tissueMaterial(base, base2, { fat = 0xa9793c, rim = 0xff5a6a, glow = 0x
   });
 }
 
-function vessel(points, r, mat, segs = 64) {
-  const c = new THREE.CatmullRomCurve3(points, false, "centripetal");
-  const g = new THREE.TubeGeometry(c, segs, r, 24, false);
+function tube(curve, segs, r, radial) {
+  const g = new THREE.TubeGeometry(curve, segs, r, radial, false);
   g.setAttribute("aFat", new THREE.BufferAttribute(new Float32Array(g.attributes.position.count), 1));
-  return new THREE.Mesh(g, mat);
+  return g;
 }
+const vessel = (points, r, segs = 64) => tube(new THREE.CatmullRomCurve3(points, false, "centripetal"), segs, r, 24);
 
 export const ARCH_POINT = V(0.12, 1.66, -0.12);
 
-export function createHeart({ mobile, reduced }) {
+export function* createHeart({ mobile, reduced }) {
   const group = new THREE.Group();
   const rand = rng(11);
-  const myo = tissueMaterial(0x4a050d, 0x7a111b);
-  const heart = new THREE.Mesh(buildHeartGeometry(mobile ? 120 : 200, mobile ? 90 : 150), myo);
+  const myo = tissueMaterial(mobile, 0x4a050d, 0x7a111b);
+  const heart = new THREE.Mesh(yield* buildHeartGeometry(mobile ? 120 : 200, mobile ? 90 : 150), myo);
   group.add(heart);
+  yield;
 
-  const artMat = tissueMaterial(0xb3121f, 0xe0263a, { rim: 0xff8090, fat: 0xb3121f });
-  const veinMat = tissueMaterial(0x2a2f7a, 0x3d4bb0, { rim: 0x7f9bff, fat: 0x2a2f7a });
+  const artMat = tissueMaterial(mobile, 0xb3121f, 0xe0263a, { rim: 0xff8090, fat: 0xb3121f });
+  const veinMat = tissueMaterial(mobile, 0x2a2f7a, 0x3d4bb0, { rim: 0x7f9bff, fat: 0x2a2f7a });
   const { main, branch } = coronaryCurves();
-  const tubeWithFat = (curve, r, m) => {
-    const g = new THREE.TubeGeometry(curve, 60, r, 8, false);
-    g.setAttribute("aFat", new THREE.BufferAttribute(new Float32Array(g.attributes.position.count), 1));
-    return new THREE.Mesh(g, m);
-  };
-  main.forEach((c) => group.add(tubeWithFat(c, 0.02, artMat)));
-  branch.forEach((c) => group.add(tubeWithFat(c, 0.012, artMat)));
+  yield;
+  group.add(new THREE.Mesh(mergeGeometries([...main.map((c) => tube(c, 60, 0.02, 8)), ...branch.map((c) => tube(c, 60, 0.012, 8))]), artMat));
+  yield;
   // great cardiac vein alongside the LAD
   const gcv = surfaceCurve(range(0.42, -0.8, 10).map((y) => onGroove(vAnt.clone().addScaledVector(nIV, 0.06).normalize(), y)), 0.01);
-  group.add(tubeWithFat(gcv, 0.013, veinMat));
+  group.add(new THREE.Mesh(tube(gcv, 60, 0.013, 8), veinMat));
+  yield;
 
   /* Great vessels */
-  const aortaMat = tissueMaterial(0x8a1c24, 0xa8363d, { rim: 0xff7a84, fat: 0x8a1c24, end: 1 });
-  const pulmMat = tissueMaterial(0x2a2a62, 0x3c3f8a, { rim: 0x7a88d8, fat: 0x2a2a62, end: 1 });
-  group.add(vessel([V(-0.18, 0.6, 0.05), V(-0.24, 1.05, 0.12), V(-0.2, 1.42, 0.08), ARCH_POINT, V(0.44, 1.56, -0.36), V(0.52, 1.15, -0.56), V(0.52, 0.2, -0.62), V(0.5, -0.9, -0.6)], 0.2, aortaMat, 120));
-  group.add(vessel([V(-0.1, 1.58, 0.02), V(-0.24, 1.85, 0.06), V(-0.32, 2.3, 0.08)], 0.085, aortaMat));
-  group.add(vessel([V(0.14, 1.72, -0.12), V(0.14, 2.0, -0.1), V(0.12, 2.42, -0.06)], 0.07, aortaMat));
-  group.add(vessel([V(0.36, 1.66, -0.28), V(0.5, 1.9, -0.3), V(0.72, 2.28, -0.3)], 0.075, aortaMat));
-  group.add(vessel([V(0.08, 0.55, 0.38), V(0.1, 0.95, 0.42), V(0.12, 1.18, 0.26), V(0.45, 1.3, -0.05), V(0.95, 1.22, -0.2)], 0.17, pulmMat));
-  group.add(vessel([V(0.12, 1.18, 0.26), V(-0.2, 1.24, -0.12), V(-0.6, 1.2, -0.22), V(-1.0, 1.1, -0.25)], 0.13, pulmMat));
-  group.add(vessel([V(-0.6, 0.78, 0.02), V(-0.62, 1.3, 0.05), V(-0.6, 2.1, 0.06)], 0.15, pulmMat));
-  group.add(vessel([V(-0.55, 0.05, -0.32), V(-0.58, -0.4, -0.36), V(-0.6, -1.0, -0.36)], 0.15, pulmMat));
+  const aortaMat = tissueMaterial(mobile, 0x8a1c24, 0xa8363d, { rim: 0xff7a84, fat: 0x8a1c24, end: 1 });
+  const pulmMat = tissueMaterial(mobile, 0x2a2a62, 0x3c3f8a, { rim: 0x7a88d8, fat: 0x2a2a62, end: 1 });
+  const systemic = [
+    vessel([V(-0.18, 0.6, 0.05), V(-0.24, 1.05, 0.12), V(-0.2, 1.42, 0.08), ARCH_POINT, V(0.44, 1.56, -0.36), V(0.52, 1.15, -0.56), V(0.52, 0.2, -0.62), V(0.5, -0.9, -0.6)], 0.2, 120),
+    vessel([V(-0.1, 1.58, 0.02), V(-0.24, 1.85, 0.06), V(-0.32, 2.3, 0.08)], 0.085),
+    vessel([V(0.14, 1.72, -0.12), V(0.14, 2.0, -0.1), V(0.12, 2.42, -0.06)], 0.07),
+    vessel([V(0.36, 1.66, -0.28), V(0.5, 1.9, -0.3), V(0.72, 2.28, -0.3)], 0.075),
+  ];
   for (const [a, b] of [[V(0.45, 0.95, -0.62), V(0.95, 1.0, -0.72)], [V(0.5, 0.7, -0.66), V(1.0, 0.6, -0.78)]]) {
-    group.add(vessel([a, a.clone().lerp(b, 0.5).add(V(0, 0.03, -0.05)), b], 0.07, aortaMat, 20));
+    systemic.push(vessel([a, a.clone().lerp(b, 0.5).add(V(0, 0.03, -0.05)), b], 0.07, 20));
   }
+  group.add(new THREE.Mesh(mergeGeometries(systemic), aortaMat));
+  yield;
+  group.add(new THREE.Mesh(mergeGeometries([
+    vessel([V(0.08, 0.55, 0.38), V(0.1, 0.95, 0.42), V(0.12, 1.18, 0.26), V(0.45, 1.3, -0.05), V(0.95, 1.22, -0.2)], 0.17),
+    vessel([V(0.12, 1.18, 0.26), V(-0.2, 1.24, -0.12), V(-0.6, 1.2, -0.22), V(-1.0, 1.1, -0.25)], 0.13),
+    vessel([V(-0.6, 0.78, 0.02), V(-0.62, 1.3, 0.05), V(-0.6, 2.1, 0.06)], 0.15),
+    vessel([V(-0.55, 0.05, -0.32), V(-0.58, -0.4, -0.36), V(-0.6, -1.0, -0.36)], 0.15),
+  ]), pulmMat));
+  yield;
 
   /* Orbiting data ring and particulate plasma */
   const ringN = mobile ? 900 : 1800;
@@ -242,8 +254,7 @@ export function createHeart({ mobile, reduced }) {
       const dive = smooth(0.8, 1.0, u);
       if (dive > 0) {
         target.lerp(ARCH_POINT, dive);
-        tmp.copy(ARCH_POINT).add(V(0.05, 0.12, 0.35));
-        pos.lerp(tmp, dive * 0.95);
+        pos.lerp(tmp.set(ARCH_POINT.x + 0.05, ARCH_POINT.y + 0.12, ARCH_POINT.z + 0.35), dive * 0.95);
       }
     },
     update(time, state) {
