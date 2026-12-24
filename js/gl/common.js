@@ -70,6 +70,7 @@ export class PathTable {
 /*
  * Tube with a radius that may vary along the path (t) and around it (theta).
  * Emits uv = (t, theta/2PI) and an optional per-vertex scalar "aShade".
+ * Both callbacks also receive the ring and spoke indices, for callers with a baked table.
  */
 export function variableTube(table, radial, radiusFn, shadeFn) {
   const segs = table.n;
@@ -87,19 +88,21 @@ export function variableTube(table, radial, radiusFn, shadeFn) {
       const th = (j / radial) * Math.PI * 2;
       const c = Math.cos(th), s = Math.sin(th);
       const nx = c * N.x + s * B.x, ny = c * N.y + s * B.y, nz = c * N.z + s * B.z;
-      const r = radiusFn(t, th);
+      const r = radiusFn(t, th, i, j);
       pos[v * 3] = P.x + nx * r; pos[v * 3 + 1] = P.y + ny * r; pos[v * 3 + 2] = P.z + nz * r;
       nor[v * 3] = nx; nor[v * 3 + 1] = ny; nor[v * 3 + 2] = nz;
       uv[v * 2] = t; uv[v * 2 + 1] = j / radial;
-      if (shade) shade[v] = shadeFn(t, th);
+      if (shade) shade[v] = shadeFn(t, th, i, j);
       v++;
     }
   }
-  const idx = [];
+  const idx = new (count > 65535 ? Uint32Array : Uint16Array)(segs * radial * 6);
+  let o = 0;
   for (let i = 0; i < segs; i++) {
     for (let j = 0; j < radial; j++) {
       const a = i * (radial + 1) + j, b = a + radial + 1;
-      idx.push(a, b, a + 1, b, b + 1, a + 1);
+      idx[o++] = a; idx[o++] = b; idx[o++] = a + 1;
+      idx[o++] = b; idx[o++] = b + 1; idx[o++] = a + 1;
     }
   }
   const g = new THREE.BufferGeometry();
@@ -107,9 +110,69 @@ export function variableTube(table, radial, radiusFn, shadeFn) {
   g.setAttribute("normal", new THREE.BufferAttribute(nor, 3));
   g.setAttribute("uv", new THREE.BufferAttribute(uv, 2));
   if (shade) g.setAttribute("aShade", new THREE.BufferAttribute(shade, 1));
-  g.setIndex(count > 65535 ? new THREE.Uint32BufferAttribute(idx, 1) : new THREE.Uint16BufferAttribute(idx, 1));
-  if (radiusFn.recomputeNormals) g.computeVertexNormals();
+  g.setIndex(new THREE.BufferAttribute(idx, 1));
   return g;
+}
+
+/* Folds indexed geometries that share a material (and the same attributes) into one draw call. */
+export function mergeGeometries(list) {
+  const out = new THREE.BufferGeometry();
+  let vCount = 0, iCount = 0;
+  for (const g of list) { vCount += g.attributes.position.count; iCount += g.index.count; }
+  for (const name in list[0].attributes) {
+    const size = list[0].attributes[name].itemSize;
+    const all = new Float32Array(vCount * size);
+    let o = 0;
+    for (const g of list) { all.set(g.attributes[name].array, o); o += g.attributes[name].array.length; }
+    out.setAttribute(name, new THREE.BufferAttribute(all, size));
+  }
+  const idx = new (vCount > 65535 ? Uint32Array : Uint16Array)(iCount);
+  let vo = 0, io = 0;
+  for (const g of list) {
+    const gi = g.index.array;
+    for (let i = 0; i < gi.length; i++) idx[io + i] = gi[i] + vo;
+    vo += g.attributes.position.count; io += gi.length;
+  }
+  out.setIndex(new THREE.BufferAttribute(idx, 1));
+  return out;
+}
+
+/*
+ * Bakes paths into a float texture so particles can be advected in the vertex shader.
+ * One row per path (position, radius in w); with radii, two more rows hold the normal and binormal.
+ */
+export function pathTexture(tables, samples, radii) {
+  const rows = radii ? 3 : 1;
+  const data = new Float32Array(samples * tables.length * rows * 4);
+  const v = new THREE.Vector3();
+  tables.forEach((t, k) => {
+    for (let i = 0; i < samples; i++) {
+      const u = i / (samples - 1), o = (k * rows * samples + i) * 4, row = samples * 4;
+      t.point(u, v).toArray(data, o);
+      if (!radii) continue;
+      data[o + 3] = radii[k](u);
+      t.normal(u, v).toArray(data, o + row);
+      t.binormal(u, v).toArray(data, o + row * 2);
+    }
+  });
+  const tex = new THREE.DataTexture(data, samples, tables.length * rows, THREE.RGBAFormat, THREE.FloatType);
+  tex.needsUpdate = true;
+  return tex;
+}
+export const PATH_GLSL = /* glsl */ `
+  uniform highp sampler2D uPath;
+  vec4 pathAt(float u, int row){
+    float f = u * float(textureSize(uPath, 0).x - 1);
+    int i = int(f);
+    return mix(texelFetch(uPath, ivec2(i, row), 0), texelFetch(uPath, ivec2(i + 1, row), 0), f - float(i));
+  }
+`;
+
+/* Compiles an object's shaders without blocking where the browser supports it. */
+export function precompile(renderer, object, camera, scene) {
+  if (renderer.extensions.has("KHR_parallel_shader_compile")) return renderer.compileAsync(object, camera, scene);
+  renderer.compile(object, camera, scene);
+  return new Promise((done) => setTimeout(done, 30));
 }
 
 /* Soft round sprite used by every particle system. */

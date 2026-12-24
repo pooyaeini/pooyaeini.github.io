@@ -1,6 +1,6 @@
 /* Stage 0 / outro: holographic human figure with a pulsing heart and a live arterial tree. */
 import * as THREE from "three";
-import { rng, flowMaterial, POINT_FRAG, smooth, lerp } from "./common.js";
+import { rng, flowMaterial, mergeGeometries, POINT_FRAG, smooth, lerp } from "./common.js";
 
 const V = (x, y, z) => new THREE.Vector3(x, y, z);
 
@@ -24,9 +24,12 @@ function smin(a, b, k) {
   return Math.min(a, b) - h * h * k * 0.25;
 }
 
-const PARTS = [];
-const E = (c, r) => PARTS.push((x, y, z) => sdEllipsoid(x, y, z, c, r));
-const C = (a, b, r1, r2) => PARTS.push((x, y, z) => sdCone(x, y, z, a, b, r1, r2 ?? r1));
+const PARTS = [];   // each with a bounding sphere, so distant parts can be skipped
+const E = (c, r) => PARTS.push({ sd: (x, y, z) => sdEllipsoid(x, y, z, c, r), c, r: Math.max(...r) });
+const C = (a, b, r1, r2 = r1) => PARTS.push({
+  sd: (x, y, z) => sdCone(x, y, z, a, b, r1, r2),
+  c: a.map((v, i) => (v + b[i]) / 2), r: Math.hypot(b[0] - a[0], b[1] - a[1], b[2] - a[2]) / 2 + Math.max(r1, r2),
+});
 // head, jaw, neck
 E([0, 1.64, 0.005], [0.083, 0.108, 0.098]);
 E([0, 1.57, 0.03], [0.062, 0.05, 0.06]);
@@ -50,11 +53,14 @@ for (const s of [-1, 1]) {
 
 function bodySDF(x, y, z) {
   let d = 1e9;
-  for (let i = 0; i < PARTS.length; i++) d = smin(d, PARTS[i](x, y, z), 0.045);
+  for (let i = 0; i < PARTS.length; i++) {
+    const p = PARTS[i], dx = x - p.c[0], dy = y - p.c[1], dz = z - p.c[2], reach = d + 0.045 + p.r;
+    if (dx * dx + dy * dy + dz * dz < reach * reach) d = smin(d, p.sd(x, y, z), 0.045);
+  }
   return d;
 }
 
-function sampleBody(count, rand) {
+function* sampleBody(count, rand) {
   const pos = new Float32Array(count * 3);
   const nor = new Float32Array(count * 3);
   const rnd = new Float32Array(count);
@@ -79,7 +85,7 @@ function sampleBody(count, rand) {
     pos.set([x + gx * j, y + gy * j, z + gz * j], n * 3);
     nor.set([gx, gy, gz], n * 3);
     rnd[n] = rand();
-    n++;
+    if (++n % 400 === 0) yield;
   }
   return { pos: pos.subarray(0, n * 3), nor: nor.subarray(0, n * 3), rnd: rnd.subarray(0, n) };
 }
@@ -103,12 +109,12 @@ function arterialPaths() {
   return P.map((pts) => new THREE.CatmullRomCurve3(pts, false, "centripetal"));
 }
 
-export function createBody({ mobile, reduced }) {
+export function* createBody({ mobile, reduced }) {
   const group = new THREE.Group();
   const rand = rng(7);
 
   /* Holographic point shell */
-  const data = sampleBody(mobile ? 16000 : 32000, rand);
+  const data = yield* sampleBody(mobile ? 16000 : 32000, rand);
   const geo = new THREE.BufferGeometry();
   geo.setAttribute("position", new THREE.BufferAttribute(data.pos, 3));
   geo.setAttribute("normal", new THREE.BufferAttribute(data.nor, 3));
@@ -170,14 +176,14 @@ export function createBody({ mobile, reduced }) {
   /* Arterial (red) and venous (blue) trees with traveling pulse waves */
   const art = flowMaterial({ color: 0xff2a3d, rim: 0xff5566, speed: 1.1, wave: 1.4 });
   const ven = flowMaterial({ color: 0x3a6dff, rim: 0x5b8cff, pulse: 0.25, speed: 0.35, wave: 1.0, opacity: 0.55 });
-  const vessels = new THREE.Group();
-  arterialPaths().forEach((curve, i) => {
-    const r = i < 2 ? 0.0085 : 0.0048;
-    vessels.add(new THREE.Mesh(new THREE.TubeGeometry(curve, 80, r, 6, false), art));
+  const paths = arterialPaths();
+  group.add(new THREE.Mesh(mergeGeometries(paths.map((curve, i) => new THREE.TubeGeometry(curve, 80, i < 2 ? 0.0085 : 0.0048, 6, false))), art));
+  yield;
+  group.add(new THREE.Mesh(mergeGeometries(paths.map((curve, i) => {
     const shifted = new THREE.CatmullRomCurve3(curve.points.map((p) => p.clone().add(V(-0.014, 0, 0.006))), false, "centripetal");
-    vessels.add(new THREE.Mesh(new THREE.TubeGeometry(shifted, 60, r * 0.8, 5, false), ven));
-  });
-  group.add(vessels);
+    return new THREE.TubeGeometry(shifted, 60, (i < 2 ? 0.0085 : 0.0048) * 0.8, 5, false);
+  })), ven));
+  yield;
 
   /* The heart itself: a bright beating core */
   const heartMat = new THREE.MeshBasicMaterial({ color: new THREE.Color(2.2, 0.25, 0.35), transparent: true });
@@ -215,6 +221,7 @@ export function createBody({ mobile, reduced }) {
       { text: "Abdominal aorta", sub: "Aneurysm biomarkers", pos: V(0.0, 1.03, -0.04), stages: [0], range: [0.5, 0.9] },
     ],
     setPixelRatio(pr) { pointsMat.uniforms.uPR.value = pr; },
+    setDensity(d) { geo.setDrawRange(0, Math.round(data.rnd.length * d)); },
     /* Camera rig: stage 0 zooms from full figure to the chest, stage 7 is a calm, distant orbit. */
     rig(stage, u, time, pos, target) {
       if (stage === 0) {
@@ -226,9 +233,8 @@ export function createBody({ mobile, reduced }) {
         pos.set(target.x + Math.sin(ang) * dist, ty + lerp(0.1, 0.06, z), target.z + Math.cos(ang) * dist);
         const dive = smooth(0.82, 1.0, u);
         if (dive > 0) {
-          tmp.copy(HEART_POS);
-          target.lerp(tmp, dive);
-          pos.lerp(tmp.add(V(0.02, 0.0, 0.12)), dive * 0.92);
+          target.lerp(HEART_POS, dive);
+          pos.lerp(tmp.set(HEART_POS.x + 0.02, HEART_POS.y, HEART_POS.z + 0.12), dive * 0.92);
         }
       } else {
         const ang = 0.6 + u * 0.8 + (reduced ? 0 : time * 0.03);
